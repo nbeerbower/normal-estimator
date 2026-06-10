@@ -70,11 +70,17 @@ estimator::Point planeFromPoints(std::vector<uint32_t> neighbors) {
 	return dir;
 }
 
-void propagateOrientation(estimator::Point p, uint32_t nextIndex) {
-	estimator::Point nextPoint = normals.at(nextIndex);
-	estimator::Point invertedPoint(nextPoint.x * -1, nextPoint.y * -1, nextPoint.z * -1);
+// Angle between two unit vectors, clamping the dot product so float drift cant produce NaN
+float angleBetween(estimator::Point a, estimator::Point b) {
+	float d = a.dot(b);
+	if (d > 1.0f) d = 1.0f;
+	if (d < -1.0f) d = -1.0f;
+	return acos(d);
+}
 
-	if (acos(invertedPoint.dot(p)) < acos(nextPoint.dot(p))) {
+void propagateOrientation(estimator::Point p, uint32_t nextIndex) {
+	// Flip when the normal points away from p, i.e. the inverted normal is the closer match
+	if (normals.at(nextIndex).dot(p) < 0) {
 		normals.at(nextIndex).flipSign();
 	}
 }
@@ -91,6 +97,11 @@ int main(int argc, char *argv[]) {
 		points.push_back(estimator::Point(p[0], p[1], p[2]));
 	}
 
+	if (points.size() < 3) {
+		std::cerr << "at least 3 points required" << std::endl;
+		return 1;
+	}
+
 	// Sort the points so that the highest Z value is at the end
 	std::sort(points.begin(), points.end(), pointSort);
 
@@ -103,9 +114,25 @@ int main(int argc, char *argv[]) {
 	for (uint32_t i = 0; i < points.size(); ++i) {
 		estimator::Point point = points.at(i);
 		std::vector<uint32_t> results;
-		octree.radiusNeighbors<unibn::L2Distance<estimator::Point> >(point, 5.0f, results);
-		estimator::Point normal = planeFromPoints(results);
-		normals.push_back(normal);
+		float searchRadius = 5.0f;
+		// Grow the search radius until the neighborhood spans a plane
+		while (true) {
+			octree.radiusNeighbors<unibn::L2Distance<estimator::Point> >(point, searchRadius, results);
+			if (results.size() >= 3) {
+				try {
+					normals.push_back(planeFromPoints(results));
+					break;
+				}
+				catch (const char*) {
+					// Degenerate neighborhood (e.g. collinear points), search wider
+				}
+			}
+			if (results.size() == points.size()) {
+				std::cerr << "points dont span a plane" << std::endl;
+				return 1;
+			}
+			searchRadius *= 2.0f;
+		}
 	}
 
 	// Build Riemmanian Graph from Euclidean Minimum Spanning Tree
@@ -149,7 +176,7 @@ int main(int argc, char *argv[]) {
 			std::set<uint32_t>::iterator find = emstSet.find(edge->to);
 			bool visited = find != emstSet.end();
 			if (visited) {
-				free(*i);
+				delete *i;
 				i = pEdges->erase(i);
 			} else {
 				if (edge->cost < minDist) {
@@ -162,27 +189,31 @@ int main(int argc, char *argv[]) {
 		estimator::Edge* newEdge = pEdges->at(minIndex);
 		
 		// Add new edge to riemannian graph using cosine similarity of normals as cost
-		riemann->addEdge(newEdge->from, newEdge->to, acos(normals.at(newEdge->from).dot(normals.at(newEdge->to))));
+		riemann->addEdge(newEdge->from, newEdge->to, angleBetween(normals.at(newEdge->from), normals.at(newEdge->to)));
 		pEdges->erase(pEdges->begin() + minIndex);
 
 		curIndex = newEdge->to;
 		emstSet.insert(curIndex);
-		free(newEdge);
+		delete newEdge;
+	}
+	for (auto i = pEdges->begin(); i != pEdges->end(); ++i) {
+		delete *i;
 	}
 	delete pEdges;
 
 	// Add additional edges to reduce tree sparsity
+	const size_t wantedNeighbors = std::min((size_t)6, points.size());
 	for (uint32_t i = 0; i < points.size(); i++) {
 		std::vector<uint32_t> neighbors;
 		float searchRadius = 0.5f;
-		while (neighbors.size() < 6) {
+		while (neighbors.size() < wantedNeighbors) {
 			octree.radiusNeighbors<unibn::L2Distance<estimator::Point> >(points.at(i), searchRadius, neighbors);
 			searchRadius += 0.1f;
 		}
 		for (int j = 0; j < neighbors.size(); j++) {
 			uint32_t idx = neighbors.at(j);
 			if (idx != i) {
-				riemann->addEdge(i, idx, acos(normals.at(i).dot(normals.at(idx))));
+				riemann->addEdge(i, idx, angleBetween(normals.at(i), normals.at(idx)));
 			}
 		}
 	}
@@ -222,6 +253,9 @@ int main(int argc, char *argv[]) {
 		std::vector<estimator::Edge*>* neighbors = riemann->getNeighbors(to);
 		pEdges->insert(pEdges->end(), neighbors->begin(), neighbors->end());
 	}
+	// Edges in this list are owned by the graph
+	delete pEdges;
+	delete riemann;
 
 	// Output results to STDOUT
 	for (uint32_t i = 0; i < points.size(); ++i) {
